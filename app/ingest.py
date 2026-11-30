@@ -56,35 +56,58 @@ def import_csvs(database_engine=engine):
     Base.metadata.create_all(database_engine)
     stats = Counter()
     with SessionLocal(bind=database_engine) as session, session.begin():
+        # Read existing natural keys in a few queries rather than doing one
+        # network round-trip per source row. This keeps hosted PostgreSQL imports
+        # practical while retaining the same repeatable upsert behavior.
+        vendors_by_code = {row.vendor_code: row for row in session.scalars(select(Vendor))}
+        customers_by_code = {row.customer_code: row for row in session.scalars(select(Customer))}
+        items_by_code = {row.item_code: row for row in session.scalars(select(Item))}
+        aliases_by_code = {row.source_code: row for row in session.scalars(select(ItemAlias))}
+        inventory_by_key = {(row.snapshot_date, row.item_code, row.location, row.lot_no): row
+                            for row in session.scalars(select(InventoryLot))}
+        sales_by_key = {(row.order_no, row.line_no): row for row in session.scalars(select(SalesLine))}
+        pos_by_key = {(row.po_no, row.line_no): row for row in session.scalars(select(PurchaseOrderLine))}
+        prices_by_key = {(row.source_item_code, row.price_tier, row.effective_from): row
+                         for row in session.scalars(select(PriceRecord))}
+
         # Vendors and customers are loaded before their foreign-key dependents.
         for row in load_csv("vendors"):
             code = normalize_code(row["vendor_code"])
             days, low, high, source, lead_source = _vendor_lead({**row, "vendor_code": code})
-            record = session.get(Vendor, code)
+            record = vendors_by_code.get(code)
             values = dict(vendor_name=clean_text(row["vendor_name"]) or code,
                 country=clean_text(row["country"]), lead_time_days=days,
                 lead_time_min_days=low, lead_time_max_days=high, source_lead_time=source,
-                lead_time_source=lead_source, payment_terms=clean_text(row["payment_terms"]),
-                currency=clean_text(row["currency"]), contact_email=clean_text(row["contact_email"]),
-                phone=clean_text(row["phone"]), address=clean_text(row["address"]))
+                lead_time_source=lead_source, payment_terms=None, currency=None,
+                contact_email=None, phone=None, address=None)
             if record is None:
-                session.add(Vendor(vendor_code=code, **values))
+                record = Vendor(vendor_code=code, **values)
+                session.add(record)
+                vendors_by_code[code] = record
             else:
                 for key, value in values.items(): setattr(record, key, value)
             stats["vendors"] += 1
+        # The session disables autoflush. Persist parent rows before dependent
+        # item/PO inserts so PostgreSQL foreign-key checks see the vendors.
+        session.flush()
         for row in load_csv("customers"):
             code = normalize_code(row["customer_code"])
-            values = dict(customer_name=clean_text(row["customer_name"]) or code,
-                customer_type=clean_text(row["customer_type"]), salesperson=clean_text(row["salesperson"]),
-                city=clean_text(row["city"]), state=clean_text(row["state"]),
-                credit_limit=decimal_value(row["credit_limit"]), payment_terms=clean_text(row["payment_terms"]),
-                delivery_route=clean_text(row["delivery_route"]), tax_id=clean_text(row["tax_id"]),
-                created_date=parse_date(row["created_date"]))
-            record = session.get(Customer, code)
-            if record is None: session.add(Customer(customer_code=code, **values))
+            # Retain only the stable key and customer type used by purchasing.
+            # Use the key as a non-identifying display placeholder; discard PII
+            # and commercial/customer service fields that the MVP never reads.
+            values = dict(customer_name=code,
+                customer_type=clean_text(row["customer_type"]), salesperson=None,
+                city=None, state=None, credit_limit=None, payment_terms=None,
+                delivery_route=None, tax_id=None, created_date=None)
+            record = customers_by_code.get(code)
+            if record is None:
+                record = Customer(customer_code=code, **values)
+                session.add(record)
+                customers_by_code[code] = record
             else:
                 for key, value in values.items(): setattr(record, key, value)
             stats["customers"] += 1
+        session.flush()
 
         # Normalize colliding item codes and merge only missing attributes into the
         # first (most complete) source row. Preserve each original code as an alias.
@@ -101,11 +124,12 @@ def import_csvs(database_engine=engine):
                 status=normalize_status(row["status"], "item"), source_status=clean_text(row["status"]),
                 upc=clean_text(row["upc"]), default_bin=clean_text(row["default_bin"]),
                 created_date=parse_date(row["created_date"]))
-            record = session.get(Item, code)
+            record = items_by_code.get(code)
             if record is None:
                 record = Item(item_code=code, **values)
                 session.add(record)
                 session.flush()
+                items_by_code[code] = record
             else:
                 # The canonical row wins. Backfill only fields that were absent.
                 for key, value in values.items():
@@ -114,10 +138,14 @@ def import_csvs(database_engine=engine):
                 if record.status == "unknown" and values["status"] != "unknown":
                     record.status, record.source_status = values["status"], values["source_status"]
             original = row["item_code"]
-            alias = session.get(ItemAlias, original)
-            if alias is None: session.add(ItemAlias(source_code=original, item_code=code))
+            alias = aliases_by_code.get(original)
+            if alias is None:
+                alias = ItemAlias(source_code=original, item_code=code)
+                session.add(alias)
+                aliases_by_code[original] = alias
             elif alias.item_code != code: raise ValueError(f"Alias {original!r} maps to multiple items")
             stats["items_source"] += 1
+        session.flush()
 
         # Import transactional facts. Natural keys make reruns idempotent.
         for row in load_csv("inventory_on_hand"):
@@ -128,8 +156,11 @@ def import_csvs(database_engine=engine):
                 pack_date=parse_date(row["pack_date"]), expiry_date=parse_date(row["expiry_date"]),
                 received_date=parse_date(row["received_date"]), unit_cost=decimal_value(row["unit_cost"]),
                 vendor_lot_ref=clean_text(row["vendor_lot_ref"]))
-            record = session.get(InventoryLot, key)
-            if record is None: session.add(InventoryLot(snapshot_date=key[0], item_code=item, location=key[2], lot_no=key[3], **values))
+            record = inventory_by_key.get(key)
+            if record is None:
+                record = InventoryLot(snapshot_date=key[0], item_code=item, location=key[2], lot_no=key[3], **values)
+                session.add(record)
+                inventory_by_key[key] = record
             else:
                 for k, v in values.items(): setattr(record, k, v)
             stats["inventory_source"] += 1
@@ -137,15 +168,20 @@ def import_csvs(database_engine=engine):
         for row in load_csv("sales_lines"):
             item = normalize_code(row["item_code"])
             key = (clean_text(row["order_no"]), int(row["line_no"]))
+            customer_name = clean_text(row["customer_name"]) or ""
             values = dict(order_date=parse_date(row["order_date"]), ship_date=parse_date(row["ship_date"]),
-                customer_code=normalize_code(row["customer_code"]), customer_name_source=clean_text(row["customer_name"]),
+                customer_code=normalize_code(row["customer_code"]),
+                customer_name_source="TRANSFER" if "TRANSFER" in customer_name.upper() else None,
                 item_code=item, item_description_source=clean_text(row["item_description"]),
                 qty=decimal_value(row["qty"]), source_qty=row["qty"], uom=normalize_uom(row["uom"]),
                 source_uom=clean_text(row["uom"]), unit_price=decimal_value(row["unit_price"]),
                 ext_price=decimal_value(row["ext_price"]), status=normalize_status(row["status"], "sales"),
-                source_status=clean_text(row["status"]), salesperson=clean_text(row["salesperson"]))
-            record = session.get(SalesLine, key)
-            if record is None: session.add(SalesLine(order_no=key[0], line_no=key[1], **values))
+                source_status=clean_text(row["status"]), salesperson=None)
+            record = sales_by_key.get(key)
+            if record is None:
+                record = SalesLine(order_no=key[0], line_no=key[1], **values)
+                session.add(record)
+                sales_by_key[key] = record
             else:
                 for k, v in values.items(): setattr(record, k, v)
             stats["sales_source"] += 1
@@ -164,8 +200,11 @@ def import_csvs(database_engine=engine):
                 stats["po_duplicate_rows_skipped"] += 1
                 continue
             seen_po[key] = values
-            record = session.get(PurchaseOrderLine, key)
-            if record is None: session.add(PurchaseOrderLine(po_no=key[0], line_no=key[1], **values))
+            record = pos_by_key.get(key)
+            if record is None:
+                record = PurchaseOrderLine(po_no=key[0], line_no=key[1], **values)
+                session.add(record)
+                pos_by_key[key] = record
             else:
                 for k, v in values.items(): setattr(record, k, v)
             stats["purchase_order_source"] += 1
@@ -174,14 +213,16 @@ def import_csvs(database_engine=engine):
         for row in load_csv("price_list"):
             source_code = clean_text(row["item_code"])
             item_code = normalize_code(source_code)
-            if item_code and session.get(Item, item_code) is None: item_code = None
+            if item_code and item_code not in items_by_code: item_code = None
             tier, effective = clean_text(row["price_tier"]), parse_date(row["effective_from"])
-            statement = select(PriceRecord).where(PriceRecord.source_item_code == source_code,
-                PriceRecord.price_tier == tier, PriceRecord.effective_from == effective)
-            record = session.scalar(statement)
+            key = (source_code, tier, effective)
+            record = prices_by_key.get(key)
             values = dict(item_code=item_code, price=decimal_value(row["price"]), uom=normalize_uom(row["uom"]),
                 effective_to=parse_date(row["effective_to"]))
-            if record is None: session.add(PriceRecord(source_item_code=source_code, price_tier=tier, effective_from=effective, **values))
+            if record is None:
+                record = PriceRecord(source_item_code=source_code, price_tier=tier, effective_from=effective, **values)
+                session.add(record)
+                prices_by_key[key] = record
             else:
                 for k, v in values.items(): setattr(record, k, v)
             stats["price_source"] += 1

@@ -24,6 +24,8 @@ def test_import_is_repeatable_and_relationships_resolve():
         assert session.scalar(select(func.count()).select_from(PurchaseOrderLine)) == 375
         assert session.scalar(select(func.count()).select_from(PriceRecord)) == 79
         assert session.scalar(select(func.count()).select_from(ItemAlias)) == 48
+        assert all(session.get(Vendor, item.vendor_code) is not None
+                   for item in session.scalars(select(Item)) if item.vendor_code)
         assert session.get(Item, "SHR-1620") is not None
         shrimp_aliases = session.scalars(select(ItemAlias).where(ItemAlias.item_code == "SHR-1620")).all()
         assert len(shrimp_aliases) >= 2
@@ -35,6 +37,15 @@ def test_import_is_repeatable_and_relationships_resolve():
         assert unmatched
         assert {record.source_item_code for record in unmatched} == {"FUEL-SURCH", "FUEL SURCHARGE"}
 
+        assert all(customer.customer_name == customer.customer_code and customer.tax_id is None
+                   and customer.credit_limit is None and customer.city is None
+                   and customer.salesperson is None for customer in session.scalars(select(Customer)))
+        assert all(vendor.contact_email is None and vendor.phone is None and vendor.address is None
+                   for vendor in session.scalars(select(Vendor)))
+        sales = session.scalars(select(SalesLine)).all()
+        assert all(row.customer_name_source in {None, "TRANSFER"} and row.salesperson is None for row in sales)
+        assert any(row.customer_name_source == "TRANSFER" for row in sales)
+
         before = next(row for row in get_product_recommendations(session) if row["item_code"] == "SHR-1620")
         session.add(PurchasingAcknowledgment(item_code="SHR-1620", acknowledged_at=datetime(2026, 11, 16), note="handled"))
         session.commit()
@@ -45,5 +56,3 @@ def test_import_is_repeatable_and_relationships_resolve():
         assert handled_product["risk_status"] == before["risk_status"]
         assert handled_product["excess_quantity"] == before["excess_quantity"]
         assert all(row["item_code"] != "SHR-1620" for row in without_handled["recommendations"])
-
-\n

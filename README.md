@@ -100,6 +100,7 @@ Other limits: seasonality is based on one year of history; inbound PO dates can 
 - Parse source dates before applying the fixed business date and snapshot rules.
 - Convert pounds and cases only when the item master contains validated pack conversion data; flag unsupported conversions rather than guessing.
 - Exclude fresh, discontinued, and `ZZ`-prefixed products from purchasing recommendations.
+- Keep only customer codes/types needed for joins and demand exclusions; do not import tax IDs, credit limits, customer contact/location fields, vendor contact details, or salesperson names. Preserve only a `TRANSFER` marker from source customer names so transfer sales remain excludable.
 - The source CSVs contain customer/vendor information and are excluded by `.gitignore`, along with the kickoff transcript and preserved assignment README. Do not publish those original assessment materials without authorization.
 
 ## AI assistance and manual review

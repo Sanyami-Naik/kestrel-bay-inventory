@@ -1,0 +1,1 @@
+"""Nammu inventory purchasing backend."""

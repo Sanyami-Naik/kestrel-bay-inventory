@@ -1,0 +1,45 @@
+# Secrets and local environment files. Keep safe example templates tracked.
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+
+# Python environments, bytecode, and test/tool caches.
+.venv/
+venv/
+**/.venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+pytest-cache-files-*/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node dependencies and generated builds.
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+build/
+**/build/
+
+# Local databases, logs, and temporary/editor files.
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Original customer assessment inputs include customer/vendor information.
+data/*.csv
+kickoff-call-transcript.md
+README.assignment.md
